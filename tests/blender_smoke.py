@@ -117,7 +117,52 @@ for obj in (arc, arc.string_lights_output.objects[0]):
         assert (world - contact).dot(normal) >= -1e-4, 'Geometry inside sphere'
     evaluated.to_mesh_clear()
 
+# Auto detection: draw from one cube onto a separate, higher cube.
+settings.surface = None
+settings.auto_surface = True
+bpy.ops.mesh.primitive_cube_add(location=(2, 0, 1))
+second = bpy.context.object
+bpy.context.view_layer.update()
+multi = cable([(-.8, -.5, 1.02), (.2, -.5, 1.02), (.9, -.5, 1.02),
+               (.98, -.5, 1.1), (.98, -.5, 1.8), (1.02, -.5, 2.02), (2, -.5, 2.02)])
+bpy.ops.string_lights.build()
+targets = addon.surface_targets(multi, settings)
+assert surface in targets and second in targets
+assert not any(obj.get('string_lights_generated') for obj in targets)
+evaluated = multi.evaluated_get(bpy.context.evaluated_depsgraph_get())
+mesh = evaluated.to_mesh()
+for vertex in mesh.vertices:
+    world = evaluated.matrix_world @ vertex.co
+    assert not (abs(world.x - 2) < .9999 and abs(world.y) < .9999 and abs(world.z - 1) < .9999), 'Cable inside second cube'
+    assert max(abs(c) for c in world) >= .9999, 'Cable inside first cube'
+evaluated.to_mesh_clear()
+
+# Continuing appends source points on the same object, preserving the output collection.
+identity = multi.as_pointer()
+collection = multi.string_lights_output
+points = addon.source_points(multi)
+points.extend([Vector((2.4, -.5, 2.02)), Vector((2.8, -.5, 2.02))])
+addon.set_stroke_points(multi, points)
+bpy.ops.string_lights.build()
+assert multi.as_pointer() == identity
+assert multi.string_lights_output == collection
+assert len(collection.objects) == 1
+assert addon.source_points(multi)[-1].x > 2.7
+before_cancel = addon.curve_signature(multi)
+preview = cable(points + [Vector((2.9, 0, 2.02))])
+bpy.ops.string_lights.build()
+# A drawing preview has no output objects; discard only its curve as the modal tool does.
+preview_collection = preview.string_lights_output
+for obj in list(preview_collection.objects):
+    mesh = obj.data
+    bpy.data.objects.remove(obj, do_unlink=True)
+    if mesh.users == 0:
+        bpy.data.meshes.remove(mesh)
+bpy.data.collections.remove(preview_collection)
+addon.discard_preview(preview)
+assert addon.curve_signature(multi) == before_cancel
+
 addon.unregister()
 assert not bpy.app.timers.is_registered(addon.live_tick)
 assert addon.surface_changed not in bpy.app.handlers.depsgraph_update_post
-print('PASS: surface clearance, stable rebuilds, live controls, edits, loops, sphere, cleanup')
+print('PASS: surface clearance, live controls, multiple surfaces, continuation, cancel, reload cleanup')

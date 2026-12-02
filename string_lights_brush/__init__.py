@@ -1,6 +1,6 @@
 bl_info = {
     "name": "String Lights Brush", "author": "Blender Brush Tools",
-    "version": (1, 2, 0), "blender": (4, 2, 0),
+    "version": (1, 3, 0), "blender": (4, 2, 0),
     "location": "View3D > Sidebar > String Lights",
     "description": "Draw cables with randomly oriented bulbs and optional real lights",
     "category": "Add Curve",
@@ -16,18 +16,24 @@ import urllib.request
 import urllib.error
 import time
 import hashlib
+import importlib
+import sys
+from pathlib import Path
 import bpy
 import gpu
 from gpu_extras.batch import batch_for_shader
-from bpy.props import BoolProperty, FloatProperty, IntProperty, PointerProperty, FloatVectorProperty, StringProperty
+from bpy.props import BoolProperty, FloatProperty, IntProperty, PointerProperty, FloatVectorProperty, StringProperty, EnumProperty
 from mathutils import Vector, Quaternion
 from mathutils.bvhtree import BVHTree
 from mathutils.geometry import interpolate_bezier, intersect_line_plane
 from bpy_extras import view3d_utils
+from . import updater
 
 LIVE_SIGNATURES = {}
 DRAWING = False
 SURFACE_REVISIONS = {}
+UPDATING = False
+BLENDER_VERSION = tuple(bpy.app.version)
 
 
 @bpy.app.handlers.persistent
@@ -42,14 +48,15 @@ def surface_changed(scene, depsgraph):
 
 def live_signature(path, settings):
     values = tuple(str(getattr(settings, prop)) for prop in SLSettings.__annotations__
-                   if prop not in {'repository', 'update_status'})
-    target = settings.surface or path.string_lights_surface
+                   if prop not in {'repository', 'update_status', 'continue_end'})
+    targets = surface_targets(path, settings)
     return (curve_signature(path), tuple(tuple(row) for row in path.matrix_world), values,
-            (tuple(tuple(row) for row in target.matrix_world), SURFACE_REVISIONS.get(target.as_pointer(), 0)) if target else None)
+            tuple((target.as_pointer(), tuple(tuple(row) for row in target.matrix_world),
+                   SURFACE_REVISIONS.get(target.as_pointer(), 0)) for target in targets))
 
 
 def live_tick():
-    if DRAWING or bpy.context.mode != 'OBJECT' or not hasattr(bpy.context.scene, 'string_lights'):
+    if DRAWING or UPDATING or bpy.context.mode != 'OBJECT' or not hasattr(bpy.context.scene, 'string_lights'):
         return .3
     settings = bpy.context.scene.string_lights
     path = bpy.context.active_object
@@ -123,6 +130,8 @@ def spaced_points(points, spacing, limit):
 
 class SLSettings(bpy.types.PropertyGroup):
     live_update: BoolProperty(name="Live update", default=True)
+    auto_surface: BoolProperty(name="Auto-detect all surfaces", default=True)
+    continue_end: EnumProperty(name="Continue from", items=[('END', 'End', 'Extend the last endpoint'), ('START', 'Start', 'Extend the first endpoint')], default='END')
     surface: PointerProperty(name="Surface", type=bpy.types.Object, poll=lambda self, obj: obj.type == 'MESH' and not obj.get('string_lights_generated'))
     auto_close: BoolProperty(name="Join nearby ends", default=True)
     close_distance: FloatProperty(name="Join distance", default=0.08, min=0.001, subtype='DISTANCE')
@@ -201,22 +210,68 @@ def curve_stamp(path):
     return hashlib.sha256(repr(curve_signature(path)).encode('utf-8')).hexdigest()
 
 
+def surface_targets(path, settings):
+    if settings.auto_surface:
+        return [obj for obj in bpy.context.view_layer.objects
+                if obj and obj.type == 'MESH' and obj.visible_get() and not obj.get('string_lights_generated')]
+    target = settings.surface or (path.string_lights_surface if path else None)
+    return [target] if target and target.type == 'MESH' else []
+
+
 def surface_tree(target, depsgraph):
-    evaluated = target.evaluated_get(depsgraph)
-    mesh = evaluated.to_mesh()
-    try:
-        return BVHTree.FromPolygons([evaluated.matrix_world @ v.co for v in mesh.vertices],
-                                   [tuple(p.vertices) for p in mesh.polygons])
-    finally:
-        evaluated.to_mesh_clear()
+    targets = [target] if isinstance(target, bpy.types.Object) else target
+    vertices, polygons = [], []
+    for obj in targets:
+        evaluated = obj.evaluated_get(depsgraph)
+        mesh = evaluated.to_mesh()
+        try:
+            offset = len(vertices)
+            vertices.extend(evaluated.matrix_world @ v.co for v in mesh.vertices)
+            polygons.extend(tuple(offset + index for index in p.vertices) for p in mesh.polygons)
+        finally:
+            evaluated.to_mesh_clear()
+    return BVHTree.FromPolygons(vertices, polygons)
 
 
-def fit_surface(path, settings, depsgraph):
-    target = path.string_lights_surface
-    if target is None:
+def source_points(path):
+    source = path.string_lights_source
+    if source and path.get('sl_fitted_signature') == curve_stamp(path):
+        temporary = bpy.data.objects.new('String Lights continuation scratch', source)
+        temporary.matrix_world = path.matrix_world.copy()
+        try:
+            return path_points(temporary)
+        finally:
+            bpy.data.objects.remove(temporary)
+    return path_points(path)
+
+
+def set_stroke_points(path, points):
+    if path.data.users > 1:
+        path.data = path.data.copy()
+    inverse = path.matrix_world.inverted_safe()
+    path.data.splines.clear()
+    spline = path.data.splines.new('POLY')
+    spline.points.add(len(points) - 1)
+    for point, co in zip(spline.points, points):
+        point.co = (*(inverse @ co), 1)
+
+
+def discard_preview(path):
+    data, source = path.data, path.string_lights_source
+    bpy.data.objects.remove(path, do_unlink=True)
+    if data.users == 0:
+        bpy.data.curves.remove(data)
+    if source and source.users == 0:
+        bpy.data.curves.remove(source)
+
+
+def fit_surface(path, settings, depsgraph, tree=None):
+    targets = surface_targets(path, settings)
+    if not targets:
         prepare_path(path, settings)
         return None
-    tree = surface_tree(target, depsgraph)
+    if tree is None:
+        tree = surface_tree(targets, depsgraph)
     signature = curve_stamp(path)
     if path.string_lights_source is None or signature != path.get('sl_fitted_signature'):
         old = path.string_lights_source
@@ -387,6 +442,7 @@ class SL_OT_draw(bpy.types.Operator):
     bl_label = 'Draw String Lights'
     bl_description = 'Drag LMB on surfaces or the cursor-height plane; release to finish; Esc cancels'
     bl_options = {'REGISTER', 'UNDO'}
+    continue_existing: BoolProperty(default=False, options={'SKIP_SAVE'})
 
     @classmethod
     def poll(cls, context):
@@ -394,11 +450,23 @@ class SL_OT_draw(bpy.types.Operator):
 
     def invoke(self, context, event):
         global DRAWING
+        if UPDATING:
+            self.report({'WARNING'}, 'Wait for the add-on update to finish')
+            return {'CANCELLED'}
+        self.original_path = context.active_object if self.continue_existing else None
+        if self.continue_existing and (not valid_path(self.original_path) or self.original_path.data.splines[0].use_cyclic_u):
+            self.report({'WARNING'}, 'Select an open cable curve to continue')
+            return {'CANCELLED'}
         DRAWING = True
-        self.points = []
+        self.points = source_points(self.original_path) if self.original_path else []
+        if self.original_path and context.scene.string_lights.continue_end == 'START':
+            self.points.reverse()
+        self.initial_count = len(self.points)
         self.path = None
         self.drawing = False
-        self.target = context.scene.string_lights.surface
+        self.target = context.scene.string_lights.surface or (self.original_path.string_lights_surface if self.original_path else None)
+        targets = surface_targets(self.original_path, context.scene.string_lights)
+        self.hit_tree = surface_tree(targets, context.evaluated_depsgraph_get()) if targets else None
         self.last_sample = 0
         self.region = next((r for r in context.area.regions if r.type == 'WINDOW'), None)
         if not self.region:
@@ -429,9 +497,8 @@ class SL_OT_draw(bpy.types.Operator):
         origin = view3d_utils.region_2d_to_origin_3d(self.region, rv3d, xy)
         direction = view3d_utils.region_2d_to_vector_3d(self.region, rv3d, xy)
         depsgraph = context.evaluated_depsgraph_get()
-        if self.target:
-            tree = surface_tree(self.target, depsgraph)
-            position, normal, _, _ = tree.ray_cast(origin, direction)
+        if self.hit_tree:
+            position, normal, _, _ = self.hit_tree.ray_cast(origin, direction)
             hit = position is not None
             if not hit:
                 return
@@ -463,16 +530,19 @@ class SL_OT_draw(bpy.types.Operator):
             self.path.hide_set(False)
             self.path.string_lights_surface = self.target
         self.path.string_lights_surface = self.target
-        self.path.data.splines.clear()
-        spline = self.path.data.splines.new('POLY')
-        spline.points.add(len(self.points) - 1)
-        for point, co in zip(spline.points, self.points):
-            point.co = (*co, 1)
+        set_stroke_points(self.path, self.points)
         if len(self.points) > 1:
-            fit_surface(self.path, context.scene.string_lights, depsgraph)
+            fit_surface(self.path, context.scene.string_lights, depsgraph, self.hit_tree)
         context.area.header_text_set(f'String Lights: {len(self.points)} points • release to build • Esc cancels')
 
     def modal(self, context, event):
+        try:
+            return self.handle_event(context, event)
+        except (ValueError, RuntimeError, ReferenceError) as error:
+            self.report({'ERROR'}, str(error))
+            return self.finish(context, cancel=True)
+
+    def handle_event(self, context, event):
         if event.type in {'ESC', 'RIGHTMOUSE'}:
             return self.finish(context, cancel=True)
         if event.type == 'LEFTMOUSE' and event.value == 'PRESS':
@@ -482,7 +552,7 @@ class SL_OT_draw(bpy.types.Operator):
             self.sample(context, event)
         elif event.type == 'LEFTMOUSE' and event.value == 'RELEASE' and self.drawing:
             self.sample(context, event)
-            return self.finish(context, cancel=len(self.points) < 2)
+            return self.finish(context, cancel=len(self.points) < 2 or len(self.points) == self.initial_count)
         elif not self.drawing and event.type in {'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE'}:
             return {'PASS_THROUGH'}
         return {'RUNNING_MODAL'}
@@ -495,13 +565,12 @@ class SL_OT_draw(bpy.types.Operator):
         context.area.header_text_set(None)
         if cancel:
             if self.path:
-                data = self.path.data
-                source = self.path.string_lights_source
-                bpy.data.objects.remove(self.path, do_unlink=True)
-                bpy.data.curves.remove(data)
-                if source and source.users == 0:
-                    bpy.data.curves.remove(source)
+                discard_preview(self.path)
             return {'CANCELLED'}
+        if self.original_path:
+            discard_preview(self.path)
+            self.path = self.original_path
+            set_stroke_points(self.path, self.points)
         bpy.ops.object.select_all(action='DESELECT')
         self.path.hide_set(False)
         self.path.select_set(True)
@@ -521,9 +590,15 @@ class SL_PT_panel(bpy.types.Panel):
         layout = self.layout
         settings = context.scene.string_lights
         layout.operator('string_lights.draw', icon='GREASEPENCIL')
+        row = layout.row()
+        row.enabled = bool(valid_path(context.active_object) and not context.active_object.data.splines[0].use_cyclic_u)
+        row.operator('string_lights.draw', text='Continue Selected Cable', icon='CURVE_PATH').continue_existing = True
+        layout.prop(settings, 'continue_end')
         layout.label(text='Drag on a surface; release to finish.')
         layout.prop(settings, 'live_update')
-        layout.prop(settings, 'surface')
+        layout.prop(settings, 'auto_surface')
+        if not settings.auto_surface:
+            layout.prop(settings, 'surface')
         for prop in ('auto_close', 'close_distance', 'smooth', 'smooth_passes', 'spacing', 'cable_radius', 'bulb_size', 'rotation', 'seed', 'limit', 'surface_offset'):
             layout.prop(settings, prop)
         layout.prop(settings, 'lights')
@@ -587,33 +662,88 @@ class SL_OT_repository(bpy.types.Operator):
 def fetch_release(slug, results):
     # Worker uses no Blender data. Network access happens only on a button click.
     try:
-        request = urllib.request.Request('https://api.github.com/repos/' + slug + '/releases/latest',
-                                         headers={'Accept': 'application/vnd.github+json',
-                                                  'User-Agent': 'String-Lights-Brush/1.2.0'})
-        with urllib.request.urlopen(request, timeout=10) as response:
-            release = json.loads(response.read(1_000_000))
-        tag = release.get('tag_name', '')
-        match = re.fullmatch(r'v?(\d+)\.(\d+)\.(\d+)', tag)
-        if not match:
-            message = 'Release tag must use vMAJOR.MINOR.PATCH'
-        elif tuple(map(int, match.groups())) > bl_info['version']:
-            message = 'Update available: ' + tag + ' (open repository)'
-        else:
-            message = 'Installed version is up to date (' + '.'.join(map(str, bl_info['version'])) + ')'
+        package = updater.download_update(slug, bl_info['version'], BLENDER_VERSION)
+        results.put((package, 'Installed version is up to date' if package is None else 'Installing update...'))
+        return
     except urllib.error.HTTPError as error:
-        message = ('Repository or published release not found' if error.code == 404
+        message = ('No published release found; pushing code alone is not a release' if error.code == 404
                    else 'GitHub request failed: HTTP ' + str(error.code))
+    except ValueError as error:
+        message = str(error)
     except Exception:
         message = 'Update check failed; check your connection'
-    results.put(message)
+    results.put((None, message))
+
+
+def reload_package(package):
+    """Main-thread callback after the updater operator has left its modal loop."""
+    global UPDATING
+    module = sys.modules[__name__]
+    # Preserve ID references and controls while unregister replaces RNA definitions.
+    scene_values = []
+    for scene in bpy.data.scenes:
+        settings = scene.string_lights
+        values = {name: tuple(getattr(settings, name)) if getattr(settings.bl_rna.properties[name], 'is_array', False)
+                  else getattr(settings, name) for name in SLSettings.__annotations__}
+        scene_values.append((scene, values))
+    pointers = ('string_lights_source', 'string_lights_surface', 'string_lights_output')
+    object_values = [(obj, {name: getattr(obj, name) for name in pointers}) for obj in bpy.data.objects]
+    transaction = None
+    status = ''
+    try:
+        transaction = updater.install_files(Path(__file__).parent, package['files'])
+        unregister()
+        importlib.invalidate_caches()
+        importlib.reload(updater)
+        importlib.reload(module)
+        module.register()
+        status = 'Updated and reloaded: ' + '.'.join(map(str, package['version']))
+    except Exception as error:
+        # Clean any partial registration, restore disk, then re-enable the old version.
+        try:
+            module.unregister()
+            if transaction:
+                updater.rollback(transaction)
+                transaction = None
+            importlib.invalidate_caches()
+            importlib.reload(updater)
+            importlib.reload(module)
+            module.register()
+            status = 'Update rolled back: ' + str(error)
+        except Exception as rollback_error:
+            status = 'Reload failed; restart Blender: ' + str(rollback_error)
+    finally:
+        for scene, values in scene_values:
+            if hasattr(scene, 'string_lights'):
+                for name, value in values.items():
+                    if hasattr(scene.string_lights, name):
+                        setattr(scene.string_lights, name, value)
+                scene.string_lights.update_status = status
+        for obj, values in object_values:
+            for name, value in values.items():
+                if hasattr(obj, name):
+                    setattr(obj, name, value)
+        module.UPDATING = False
+        if transaction:
+            updater.finish_install(transaction)
+        for window in bpy.context.window_manager.windows:
+            for area in window.screen.areas:
+                area.tag_redraw()
+        print('String Lights:', status)
+    return None
 
 
 class SL_OT_check_update(bpy.types.Operator):
     bl_idname = 'string_lights.check_update'
-    bl_label = 'Check for Update'
-    bl_description = 'Check the configured GitHub latest release; does not download or install code'
+    bl_label = 'Check & Install Update'
+    bl_description = 'Download a newer GitHub release and reload the add-on, keeping scene settings'
+
+    @classmethod
+    def poll(cls, context):
+        return not UPDATING and not DRAWING and context.mode == 'OBJECT'
 
     def execute(self, context):
+        global UPDATING
         try:
             slug = repository_slug(context.scene.string_lights.repository)
         except ValueError as error:
@@ -624,24 +754,31 @@ class SL_OT_check_update(bpy.types.Operator):
             return {'CANCELLED'}
         self.settings = context.scene.string_lights
         self.results = queue.Queue()
-        self.settings.update_status = 'Checking GitHub...'
+        UPDATING = True
+        self.settings.update_status = 'Checking GitHub and downloading any newer release...'
         threading.Thread(target=fetch_release, args=(slug, self.results), daemon=True).start()
         self.timer = context.window_manager.event_timer_add(.25, window=context.window)
         context.window_manager.modal_handler_add(self)
         return {'RUNNING_MODAL'}
 
     def modal(self, context, event):
+        global UPDATING
         if event.type == 'ESC':
             context.window_manager.event_timer_remove(self.timer)
             self.settings.update_status = 'Update check canceled'
+            UPDATING = False
             return {'CANCELLED'}
         if event.type == 'TIMER':
             try:
-                message = self.results.get_nowait()
+                package, message = self.results.get_nowait()
             except queue.Empty:
                 return {'PASS_THROUGH'}
             context.window_manager.event_timer_remove(self.timer)
             self.settings.update_status = message
+            if package:
+                bpy.app.timers.register(lambda: reload_package(package), first_interval=.1)
+            else:
+                UPDATING = False
             self.report({'INFO'}, message)
             if context.area:
                 context.area.tag_redraw()
@@ -672,12 +809,13 @@ def unregister():
     SURFACE_REVISIONS.clear()
     if surface_changed in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(surface_changed)
-    del bpy.types.Object.string_lights_source
-    del bpy.types.Object.string_lights_surface
-    del bpy.types.Object.string_lights_output
-    del bpy.types.Scene.string_lights
+    for owner, name in ((bpy.types.Object, 'string_lights_source'), (bpy.types.Object, 'string_lights_surface'),
+                        (bpy.types.Object, 'string_lights_output'), (bpy.types.Scene, 'string_lights')):
+        if hasattr(owner, name):
+            delattr(owner, name)
     for cls in reversed(CLASSES):
-        bpy.utils.unregister_class(cls)
+        if cls.is_registered:
+            bpy.utils.unregister_class(cls)
 
 
 if __name__ == '__main__':
