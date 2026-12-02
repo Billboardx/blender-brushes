@@ -1,6 +1,6 @@
 bl_info = {
     "name": "String Lights Brush", "author": "Blender Brush Tools",
-    "version": (1, 3, 0), "blender": (4, 2, 0),
+    "version": (1, 4, 0), "blender": (4, 2, 0),
     "location": "View3D > Sidebar > String Lights",
     "description": "Draw cables with randomly oriented bulbs and optional real lights",
     "category": "Add Curve",
@@ -437,6 +437,56 @@ class SL_OT_build(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def independent_meshes(context, path):
+    context.view_layer.update()
+    mesh = bpy.data.meshes.new_from_object(path.evaluated_get(context.evaluated_depsgraph_get()))
+    mesh.name = 'String Lights Cable Mesh'
+    cable = bpy.data.objects.new('String Lights Cable', mesh)
+    cable.matrix_world = path.matrix_world.copy()
+    cable['string_lights_generated'] = True
+    for collection in path.users_collection:
+        collection.objects.link(cable)
+    for child in list(path.children):
+        world = child.matrix_world.copy()
+        child.parent = None
+        child.matrix_world = world
+    data, source = path.data, path.string_lights_source
+    LIVE_SIGNATURES.pop(path.as_pointer(), None)
+    bpy.data.objects.remove(path, do_unlink=True)
+    if data.users == 0:
+        bpy.data.curves.remove(data)
+    if source and source.users == 0:
+        bpy.data.curves.remove(source)
+    bpy.ops.object.select_all(action='DESELECT')
+    cable.select_set(True)
+    context.view_layer.objects.active = cable
+    return cable
+
+
+class SL_OT_mesh_build(bpy.types.Operator):
+    bl_idname = 'string_lights.build_meshes'
+    bl_label = 'Create Cable + Bulb Meshes'
+    bl_description = 'Turn the selected curve into two independent meshes with no parenting or live link'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT' and valid_path(context.active_object)
+
+    def execute(self, context):
+        settings = context.scene.string_lights
+        saved_lights = settings.lights
+        try:
+            settings.lights = False
+            if bpy.ops.string_lights.build() != {'FINISHED'}:
+                return {'CANCELLED'}
+            independent_meshes(context, context.active_object)
+        finally:
+            settings.lights = saved_lights
+        self.report({'INFO'}, 'Created independent cable and bulb meshes')
+        return {'FINISHED'}
+
+
 class SL_OT_draw(bpy.types.Operator):
     bl_idname = 'string_lights.draw'
     bl_label = 'Draw String Lights'
@@ -575,7 +625,7 @@ class SL_OT_draw(bpy.types.Operator):
         self.path.hide_set(False)
         self.path.select_set(True)
         context.view_layer.objects.active = self.path
-        bpy.ops.string_lights.build()
+        bpy.ops.string_lights.build_meshes()
         return {'FINISHED'}
 
 
@@ -590,32 +640,18 @@ class SL_PT_panel(bpy.types.Panel):
         layout = self.layout
         settings = context.scene.string_lights
         layout.operator('string_lights.draw', icon='GREASEPENCIL')
-        row = layout.row()
-        row.enabled = bool(valid_path(context.active_object) and not context.active_object.data.splines[0].use_cyclic_u)
-        row.operator('string_lights.draw', text='Continue Selected Cable', icon='CURVE_PATH').continue_existing = True
-        layout.prop(settings, 'continue_end')
         layout.label(text='Drag on a surface; release to finish.')
-        layout.prop(settings, 'live_update')
+        layout.label(text='Output: two independent meshes.')
         layout.prop(settings, 'auto_surface')
         if not settings.auto_surface:
             layout.prop(settings, 'surface')
         for prop in ('auto_close', 'close_distance', 'smooth', 'smooth_passes', 'spacing', 'cable_radius', 'bulb_size', 'rotation', 'seed', 'limit', 'surface_offset'):
             layout.prop(settings, prop)
-        layout.prop(settings, 'lights')
-        box = layout.column()
-        box.enabled = settings.lights
-        for prop in ('energy', 'light_radius', 'colored'):
-            box.prop(settings, prop)
-        color = box.row()
-        color.enabled = not settings.colored
-        color.prop(settings, 'light_color')
-        layout.label(text='Real lights add one object per bulb.')
         layout.label(text='Your materials')
         for prop in ('cable_material', 'socket_material', 'bulb_material'):
             layout.prop(settings, prop)
-        layout.operator('string_lights.build', icon='FILE_REFRESH')
+        layout.operator('string_lights.build_meshes', icon='MESH_DATA')
         layout.label(text='Select a single Poly / Bezier curve.')
-        layout.label(text='Live updates in Object Mode.')
         layout.operator('string_lights.reset', icon='LOOP_BACK')
         layout.separator()
         layout.prop(settings, 'repository')
@@ -786,7 +822,7 @@ class SL_OT_check_update(bpy.types.Operator):
         return {'PASS_THROUGH'}
 
 
-CLASSES = (SLSettings, SL_OT_build, SL_OT_draw, SL_OT_reset, SL_OT_repository, SL_OT_check_update, SL_PT_panel)
+CLASSES = (SLSettings, SL_OT_build, SL_OT_mesh_build, SL_OT_draw, SL_OT_reset, SL_OT_repository, SL_OT_check_update, SL_PT_panel)
 
 
 def register():

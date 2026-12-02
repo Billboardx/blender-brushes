@@ -23,9 +23,12 @@ with tempfile.TemporaryDirectory(prefix='sl-reload-test-') as temporary:
     obj.string_lights_source = data.copy()
     source = obj.string_lights_source
     files = {p.name: p.read_bytes() for p in package_dir.glob('*.py')}
-    files['__init__.py'] = files['__init__.py'].replace(b'"version": (1, 3, 0)', b'"version": (1, 3, 1)', 1)
-    addon.reload_package({'files': files, 'version': (1, 3, 1)})
-    assert addon.bl_info['version'] == (1, 3, 1)
+    previous_version = addon.bl_info['version']
+    next_version = (*previous_version[:2], previous_version[2] + 1)
+    files['__init__.py'] = files['__init__.py'].replace(
+        ('"version": ' + repr(previous_version)).encode(), ('"version": ' + repr(next_version)).encode(), 1)
+    addon.reload_package({'files': files, 'version': next_version})
+    assert addon.bl_info['version'] == next_version
     assert abs(bpy.context.scene.string_lights.spacing - .42) < 1e-6
     assert bpy.context.scene.string_lights.bulb_material == material
     assert obj.string_lights_source == source
@@ -33,9 +36,9 @@ with tempfile.TemporaryDirectory(prefix='sl-reload-test-') as temporary:
     assert bpy.app.timers.is_registered(addon.live_tick)
     assert sum(handler.__name__ == 'surface_changed' for handler in bpy.app.handlers.depsgraph_update_post) == 1
     files['__init__.py'] += b'\nraise RuntimeError("Simulated incompatible update")\n'
-    addon.reload_package({'files': files, 'version': (1, 3, 2)})
+    addon.reload_package({'files': files, 'version': (*next_version[:2], next_version[2] + 1)})
     assert 'rolled back' in bpy.context.scene.string_lights.update_status
-    assert addon.bl_info['version'] == (1, 3, 1)
+    assert addon.bl_info['version'] == next_version
     assert obj.string_lights_source == source
     assert abs(bpy.context.scene.string_lights.spacing - .42) < 1e-6
     addon.unregister()
