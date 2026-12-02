@@ -46,11 +46,11 @@ def assert_cube_clear(obj):
 path = cable([(-.8, 0, 1.02), (-.3, .2, 1.02), (.4, 0, 1.02),
               (.95, .1, 1.02), (1.02, .1, .9), (1.02, 0, .2), (1.02, .2, -.7)])
 assert bpy.ops.string_lights.build() == {'FINISHED'}
-assert len(path.string_lights_output.objects) == 1
+assert len(path.children) == 1
 assert path.string_lights_surface == surface
 assert path.data.splines[0].type == 'POLY'
 assert_cube_clear(path)
-assert_cube_clear(path.string_lights_output.objects[0])
+assert_cube_clear(path.children[0])
 first = addon.curve_signature(path)
 curve_count = len(bpy.data.curves)
 for _ in range(3):
@@ -66,13 +66,13 @@ settings.lights = True
 settings.colored = False
 settings.light_color = (.3, .6, .9)
 addon.live_tick()
-lights = [obj for obj in path.string_lights_output.objects if obj.type == 'LIGHT']
+lights = [obj for obj in path.children if obj.type == 'LIGHT']
 assert lights
 assert all(abs(obj.data.color[0] - .3) < 1e-5 for obj in lights)
 settings.lights = False
 addon.live_tick()
-assert len(path.string_lights_output.objects) == 1
-assert not any(obj.type == 'LIGHT' for obj in path.string_lights_output.objects)
+assert len(path.children) == 1
+assert not any(obj.type == 'LIGHT' for obj in path.children)
 settings.live_update = False
 settings.cable_radius = .003
 addon.live_tick()
@@ -82,7 +82,7 @@ addon.live_tick()
 assert abs(path.data.bevel_depth - .003) < 1e-6
 settings.spacing = 100
 addon.live_tick()
-assert len(path.string_lights_output.objects[0].data.vertices) == 0, 'Stale bulbs after spacing change'
+assert len(path.children[0].data.vertices) == 0, 'Stale bulbs after spacing change'
 settings.spacing = .15
 addon.live_tick()
 
@@ -108,7 +108,7 @@ settings.auto_close = False
 arc = cable([(4, 0, 1.03), (4.5, 0, .9), (4.9, 0, .5), (5.03, 0, 0)])
 bpy.ops.string_lights.build()
 tree = addon.surface_tree(sphere, bpy.context.evaluated_depsgraph_get())
-for obj in (arc, arc.string_lights_output.objects[0]):
+for obj in (arc, arc.children[0]):
     evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
     mesh = evaluated.to_mesh()
     for vertex in mesh.vertices:
@@ -139,26 +139,26 @@ evaluated.to_mesh_clear()
 
 # Continuing appends source points on the same object, preserving the output collection.
 identity = multi.as_pointer()
-collection = multi.string_lights_output
+collection = multi.users_collection[0]
 points = addon.source_points(multi)
 points.extend([Vector((2.4, -.5, 2.02)), Vector((2.8, -.5, 2.02))])
 addon.set_stroke_points(multi, points)
 bpy.ops.string_lights.build()
 assert multi.as_pointer() == identity
-assert multi.string_lights_output == collection
-assert len(collection.objects) == 1
+assert multi.users_collection[0] == collection
+assert len(multi.children) == 1
 assert addon.source_points(multi)[-1].x > 2.7
 before_cancel = addon.curve_signature(multi)
 preview = cable(points + [Vector((2.9, 0, 2.02))])
 bpy.ops.string_lights.build()
 # A drawing preview has no output objects; discard only its curve as the modal tool does.
-preview_collection = preview.string_lights_output
-for obj in list(preview_collection.objects):
+preview_children = list(preview.children)
+for obj in preview_children:
     mesh = obj.data
     bpy.data.objects.remove(obj, do_unlink=True)
     if mesh.users == 0:
         bpy.data.meshes.remove(mesh)
-bpy.data.collections.remove(preview_collection)
+
 addon.discard_preview(preview)
 assert addon.curve_signature(multi) == before_cancel
 

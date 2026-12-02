@@ -1,6 +1,6 @@
 bl_info = {
     "name": "String Lights Brush", "author": "Blender Brush Tools",
-    "version": (1, 4, 0), "blender": (4, 2, 0),
+    "version": (1, 5, 0), "blender": (4, 2, 0),
     "location": "View3D > Sidebar > String Lights",
     "description": "Draw cables with randomly oriented bulbs and optional real lights",
     "category": "Add Curve",
@@ -346,25 +346,18 @@ class SL_OT_build(bpy.types.Operator):
         samples = list(spaced_points(path_points(path), settings.spacing, settings.limit))
         if not samples:
             self.report({'INFO'}, 'Cable is shorter than the bulb spacing; keeping cable only')
-        old = path.string_lights_output
-        # Duplicated curves can inherit the original output reference.
-        if old and any(obj != path and obj.string_lights_output == old for obj in bpy.data.objects):
-            old = None
-        if old:
-            for obj in list(old.objects):
-                if obj.get('string_lights_generated'):
-                    data = obj.data
-                    bpy.data.objects.remove(obj, do_unlink=True)
-                    if data and data.users == 0:
-                        if isinstance(data, bpy.types.Mesh):
-                            bpy.data.meshes.remove(data)
-                        elif isinstance(data, bpy.types.Light):
-                            bpy.data.lights.remove(data)
-            collection = old
-        else:
-            collection = bpy.data.collections.new(path.name + ' • Lights')
-            context.collection.children.link(collection)
-            path.string_lights_output = collection
+        # Scope rebuild cleanup to this cable, never to other objects in its collection.
+        for obj in list(path.children):
+            if obj.get('string_lights_generated'):
+                data = obj.data
+                bpy.data.objects.remove(obj, do_unlink=True)
+                if data and data.users == 0:
+                    if isinstance(data, bpy.types.Mesh):
+                        bpy.data.meshes.remove(data)
+                    elif isinstance(data, bpy.types.Light):
+                        bpy.data.lights.remove(data)
+        collection = path.users_collection[0] if path.users_collection else context.collection
+        path.string_lights_output = None
         path.data.dimensions = '3D'
         path.data.bevel_depth = settings.cable_radius
         path.data.bevel_resolution = 3
@@ -406,7 +399,7 @@ class SL_OT_build(bpy.types.Operator):
                 faces.extend(tuple(offset + index for index in polygon.vertices) for polygon in mesh.polygons)
                 material_indices.extend([material_index] * len(mesh.polygons))
                 smooth_faces.extend(polygon.use_smooth for polygon in mesh.polygons)
-            if settings.lights:
+            if settings.lights and not path.get('sl_mesh_only'):
                 light = bpy.data.lights.new(f'Bulb glow {i + 1:03}', 'POINT')
                 light.energy = settings.energy
                 light.shadow_soft_size = settings.light_radius
@@ -465,7 +458,7 @@ def independent_meshes(context, path):
 
 class SL_OT_mesh_build(bpy.types.Operator):
     bl_idname = 'string_lights.build_meshes'
-    bl_label = 'Create Cable + Bulb Meshes'
+    bl_label = 'Finish'
     bl_description = 'Turn the selected curve into two independent meshes with no parenting or live link'
     bl_options = {'REGISTER', 'UNDO'}
 
@@ -490,7 +483,7 @@ class SL_OT_mesh_build(bpy.types.Operator):
 class SL_OT_draw(bpy.types.Operator):
     bl_idname = 'string_lights.draw'
     bl_label = 'Draw String Lights'
-    bl_description = 'Drag LMB on surfaces or the cursor-height plane; release to finish; Esc cancels'
+    bl_description = 'Drag to draw, release to keep an editable cable, then click Finish to convert to meshes'
     bl_options = {'REGISTER', 'UNDO'}
     continue_existing: BoolProperty(default=False, options={'SKIP_SAVE'})
 
@@ -625,7 +618,9 @@ class SL_OT_draw(bpy.types.Operator):
         self.path.hide_set(False)
         self.path.select_set(True)
         context.view_layer.objects.active = self.path
-        bpy.ops.string_lights.build_meshes()
+        self.path['sl_mesh_only'] = True
+        bpy.ops.string_lights.build()
+        self.report({'INFO'}, 'Cable ready. Click Finish to create independent meshes.')
         return {'FINISHED'}
 
 
@@ -640,8 +635,11 @@ class SL_PT_panel(bpy.types.Panel):
         layout = self.layout
         settings = context.scene.string_lights
         layout.operator('string_lights.draw', icon='GREASEPENCIL')
-        layout.label(text='Drag on a surface; release to finish.')
-        layout.label(text='Output: two independent meshes.')
+        row = layout.row()
+        row.enabled = bool(valid_path(context.active_object) and not context.active_object.data.splines[0].use_cyclic_u)
+        row.operator('string_lights.draw', text='Continue Drawing', icon='CURVE_PATH').continue_existing = True
+        layout.operator('string_lights.build_meshes', text='Finish', icon='CHECKMARK')
+        layout.label(text='Release to pause. Finish creates meshes.')
         layout.prop(settings, 'auto_surface')
         if not settings.auto_surface:
             layout.prop(settings, 'surface')
@@ -650,8 +648,6 @@ class SL_PT_panel(bpy.types.Panel):
         layout.label(text='Your materials')
         for prop in ('cable_material', 'socket_material', 'bulb_material'):
             layout.prop(settings, prop)
-        layout.operator('string_lights.build_meshes', icon='MESH_DATA')
-        layout.label(text='Select a single Poly / Bezier curve.')
         layout.operator('string_lights.reset', icon='LOOP_BACK')
         layout.separator()
         layout.prop(settings, 'repository')

@@ -1,6 +1,6 @@
 # String Lights Brush
 
-Blender 4.2+ add-on, version 1.4.0. Draw a string of decorative bulbs across surfaces and get two independent mesh objects:
+Blender 4.2+ add-on, version 1.5.0. Draw a string of decorative bulbs across surfaces, then click **Finish** to get two independent mesh objects:
 
 - **String Lights Cable**: a mesh cable.
 - **String Lights Bulbs**: one mesh containing all bulbs and sockets.
@@ -17,11 +17,15 @@ If you already have v1.3.0 or newer, **Check & Install Update** downloads a newe
 
 1. Press **N** in the 3D Viewport and open **String Lights**.
 2. Adjust bulb spacing, size, rotation, cable thickness, and smoothing before drawing.
-3. Click **Draw String Lights**, drag across surfaces, and release to create the two meshes. Escape or right-click cancels.
+3. Click **Draw String Lights**, drag across surfaces, and release to keep an editable cable with bulb previews. Escape or right-click cancels the current stroke.
+4. Adjust the cable/settings or select **Continue Drawing** to extend the open cable.
+5. Click **Finish** to convert the cable to a mesh and detach the bulb mesh.
+
+Objects stay in the cable's existing collection (the active collection when drawing starts). The add-on creates no new collection. Rebuilding one cable does not remove other objects in that collection.
 
 **Auto-detect all surfaces** uses visible mesh objects and ignores generated string-light geometry. Disable it to pick one **Surface**. With no mesh targets, drawing uses the horizontal plane at the 3D cursor. Nearby endpoints can close automatically using **Join nearby ends**.
 
-To convert an older cable or an existing single-spline Poly/Bezier curve, select it and choose **Create Cable + Bulb Meshes**. Its generated bulbs are rebuilt and detached. Finished meshes are edited using Blender's normal mesh tools; brush settings apply to the next drawing. The sidebar no longer exposes live linking, continuation, or point-light controls.
+To convert an older cable or an existing single-spline Poly/Bezier curve, select it and choose **Finish**. Its generated bulbs are rebuilt and detached. Finished meshes are edited using Blender's normal mesh tools; brush settings no longer affect them.
 
 Assign or edit the named materials normally. The combined bulb mesh has separate socket and bulb material slots. Use your own emission shader if you want luminous bulbs.
 

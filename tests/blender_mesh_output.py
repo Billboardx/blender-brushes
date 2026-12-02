@@ -26,8 +26,23 @@ path.location = (3, 4, 2)
 path.rotation_euler.z = .6
 path.scale = (1.2, .8, 1)
 bpy.context.view_layer.objects.active = path
+collections_before = set(bpy.data.collections)
+existing_collection = path.users_collection[0]
+other_mesh = bpy.data.meshes.new('Other string mesh')
+other = bpy.data.objects.new('Other string - keep', other_mesh)
+other['string_lights_generated'] = True
+existing_collection.objects.link(other)
+path['sl_mesh_only'] = True
+assert bpy.ops.string_lights.build() == {'FINISHED'}
+assert path.type == 'CURVE', 'Release/preview converted before Finish'
+assert set(bpy.data.collections) == collections_before
+assert len(path.children) == 1
+assert bpy.ops.string_lights.build() == {'FINISHED'}
+assert other.name in bpy.context.scene.objects, 'Rebuild deleted another string in the same collection'
 assert bpy.ops.string_lights.build_meshes() == {'FINISHED'}
-objects = [obj for obj in bpy.context.scene.objects if obj != surface]
+objects = [obj for obj in bpy.context.scene.objects if obj not in (surface, other)]
+assert set(bpy.data.collections) == collections_before, 'Created a new collection'
+assert all(tuple(obj.users_collection) == (existing_collection,) for obj in objects)
 assert len(objects) == 2
 assert all(obj.type == 'MESH' and obj.parent is None for obj in objects)
 cable = bpy.context.active_object
